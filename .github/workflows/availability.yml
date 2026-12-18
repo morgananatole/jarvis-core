@@ -1,5 +1,4 @@
 name: JARVIS availability
-
 on:
   schedule:
     - cron: '3,13,23,33,43,53 * * * *'
@@ -8,36 +7,64 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/availability.yml'
-
-permissions: {}
-
+      - 'scripts/availability_monitor.py'
+      - 'scripts/test_availability_monitor.py'
+  pull_request:
+    paths:
+      - '.github/workflows/availability.yml'
+      - 'scripts/availability_monitor.py'
+      - 'scripts/test_availability_monitor.py'
+permissions:
+  contents: read
 concurrency:
-  group: jarvis-availability
+  group: jarvis-availability-${{ github.ref }}
   cancel-in-progress: false
-
 jobs:
-  check:
-    # Do not incur private-repository Actions charges if visibility changes.
+  test:
     if: github.event.repository.private == false
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
-      - name: Check public service and database readiness
-        env:
-          READY_URL: https://jarvis-core-ou8d.onrender.com/ready
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test monitor logic without contacting production
+        run: python3 scripts/test_availability_monitor.py
+  check:
+    # Keep public-only runner use, never run a live probe from a pull request.
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    env:
+      READY_URL: https://jarvis-core-ou8d.onrender.com/ready
+      MONITOR_STATE: ${{ runner.temp }}/jarvis-monitor-state.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore optional incident and latency state
+        id: restore
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.MONITOR_STATE }}
+          key: jarvis-availability-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            jarvis-availability-v2-
+      - name: Probe service and storage readiness
+        id: monitor
+        run: python3 scripts/availability_monitor.py
+      - name: Save incident and latency state before alerting
+        id: save
+        if: steps.monitor.outputs.state_written == 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ env.MONITOR_STATE }}
+          key: jarvis-availability-v2-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Alert on initial failure, changed diagnosis or hourly reminder
+        if: steps.monitor.outputs.alert == 'true' || (steps.monitor.outputs.ready == 'false' && (steps.restore.outcome == 'failure' || steps.save.outcome == 'failure'))
         run: |
-          python3 - <<'PY'
-          import json, os, time, urllib.request
-          for attempt in range(3):
-              try:
-                  with urllib.request.urlopen(os.environ['READY_URL'], timeout=75) as response:
-                      data = json.load(response)
-                  if data.get('configured') is True and data.get('storage_available') is True:
-                      print('JARVIS service and storage ready; mode:', data.get('reply_mode'))
-                      break
-              except Exception:
-                  pass
-              if attempt == 2:
-                  raise SystemExit('JARVIS unavailable or not ready; inspect Render logs')
-              time.sleep(5)
-          PY
+          echo '::error::JARVIS readiness failed. See the run summary for the diagnosis.'
+          exit 1
