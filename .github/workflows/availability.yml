@@ -38,7 +38,6 @@ jobs:
     timeout-minutes: 7
     env:
       READY_URL: https://jarvis-core-ou8d.onrender.com/ready
-      MONITOR_STATE: ${{ runner.temp }}/jarvis-monitor-state.json
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,12 +47,14 @@ jobs:
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
-          path: ${{ env.MONITOR_STATE }}
+          path: ${{ runner.temp }}/jarvis-monitor-state.json
           key: jarvis-availability-v2-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             jarvis-availability-v2-
       - name: Probe service and storage readiness
         id: monitor
+        env:
+          MONITOR_STATE: ${{ runner.temp }}/jarvis-monitor-state.json
         run: python3 scripts/availability_monitor.py
       - name: Save incident and latency state before alerting
         id: save
@@ -61,7 +62,7 @@ jobs:
         uses: actions/cache/save@v4
         continue-on-error: true
         with:
-          path: ${{ env.MONITOR_STATE }}
+          path: ${{ runner.temp }}/jarvis-monitor-state.json
           key: jarvis-availability-v2-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Alert on initial failure, changed diagnosis or hourly reminder
         if: steps.monitor.outputs.alert == 'true' || (steps.monitor.outputs.ready == 'false' && (steps.restore.outcome == 'failure' || steps.save.outcome == 'failure'))
